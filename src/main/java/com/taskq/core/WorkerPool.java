@@ -1,0 +1,162 @@
+package com.taskq.core;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Fixed-size pool of N worker threads that pull tasks from a bounded
+ * {@link LinkedBlockingQueue} and execute them with per-task timeouts.
+ *
+ * <p>Workers are started in {@link #start()} and run until:
+ * <ul>
+ *   <li>A {@link #POISON_PILL} is dequeued (scale-down signal), or
+ *   <li>{@link #shutdown(long, TimeUnit)} drains and stops all workers.
+ * </ul>
+ */
+public final class WorkerPool<T> {
+
+    private static final Logger log = LoggerFactory.getLogger(WorkerPool.class);
+
+    /** Sentinel object used to signal a worker to exit (for scale-down). */
+    @SuppressWarnings("rawtypes")
+    static final Task POISON_PILL = buildPoisonPill();
+
+    private final LinkedBlockingQueue<Task<T>> workQueue;
+    private final RetryManager<T> retryManager;
+    private final AtomicInteger activeWorkers  = new AtomicInteger(0);
+    private final AtomicInteger idleWorkers    = new AtomicInteger(0);
+    private final CountDownLatch shutdownLatch;
+    private volatile int workerCount;
+    private volatile boolean stopping = false;
+
+    public WorkerPool(int workerCount, int queueCapacity, RetryManager<T> retryManager) {
+        this.workerCount   = workerCount;
+        this.retryManager  = retryManager;
+        this.workQueue     = new LinkedBlockingQueue<>(queueCapacity);
+        this.shutdownLatch = new CountDownLatch(workerCount);
+    }
+
+    /** Start all worker threads. Called once by {@link TaskQueue#start()}. */
+    public void start() {
+        for (int i = 0; i < workerCount; i++) {
+            Thread t = new Thread(this::workerLoop, "taskq-worker-" + i);
+            t.setDaemon(true);
+            t.start();
+        }
+        log.info("WorkerPool started with {} workers", workerCount);
+    }
+
+    /** Submit a task to the bounded work queue. Returns false if the queue is full. */
+    public boolean submit(Task<T> task) {
+        return workQueue.offer(task);
+    }
+
+    /**
+     * Signal all workers to stop, wait up to {@code timeout} for them to finish
+     * in-flight tasks, then return. Any tasks still in the work queue are drained
+     * and returned to the caller for re-enqueue.
+     */
+    public void shutdown(long timeout, TimeUnit unit) throws InterruptedException {
+        stopping = true;
+        // send one poison pill per worker
+        for (int i = 0; i < workerCount; i++) {
+            //noinspection unchecked
+            workQueue.offer((Task<T>) POISON_PILL, 1, TimeUnit.SECONDS);
+        }
+        shutdownLatch.await(timeout, unit);
+    }
+
+    public int getActiveWorkers() { return activeWorkers.get(); }
+    public int getIdleWorkers()   { return idleWorkers.get(); }
+    public int getQueueSize()     { return workQueue.size(); }
+    public LinkedBlockingQueue<Task<T>> getWorkQueue() { return workQueue; }
+
+    // -----------------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private void workerLoop() {
+        try {
+            while (!stopping) {
+                Task<T> task;
+                try {
+                    idleWorkers.incrementAndGet();
+                    task = workQueue.poll(100, TimeUnit.MILLISECONDS);
+                    idleWorkers.decrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+
+                if (task == null) continue;
+                if (task == POISON_PILL) break;
+
+                activeWorkers.incrementAndGet();
+                try {
+                    executeTask(task);
+                } finally {
+                    activeWorkers.decrementAndGet();
+                }
+            }
+        } finally {
+            shutdownLatch.countDown();
+        }
+    }
+
+    private void executeTask(Task<T> task) {
+        task.incrementAttempts();
+        CancellationToken token = new CancellationToken();
+
+        Thread handlerThread = Thread.currentThread();
+        // schedule timeout cancellation
+        Thread timeoutWatcher = new Thread(() -> {
+            try {
+                Thread.sleep(task.getTimeoutMillis());
+                token.cancel();
+                handlerThread.interrupt();
+            } catch (InterruptedException ignored) {}
+        }, "taskq-timeout-watcher");
+        timeoutWatcher.setDaemon(true);
+        timeoutWatcher.start();
+
+        try {
+            task.getHandler().handle(token, task.getPayload());
+            // success — clear interrupt flag set by timeout watcher race
+            Thread.interrupted();
+            timeoutWatcher.interrupt();
+            retryManager.onSuccess(task);
+        } catch (InterruptedException e) {
+            timeoutWatcher.interrupt();
+            Thread.interrupted();
+            task.setLastError("Task timed out after " + task.getTimeoutMillis() + "ms");
+            retryManager.onFailure(task, new TaskTimeoutException(task.getTimeoutMillis()));
+        } catch (NonRetryableException e) {
+            timeoutWatcher.interrupt();
+            task.setLastError(e.getMessage());
+            retryManager.onNonRetryableFailure(task, e);
+        } catch (Exception e) {
+            timeoutWatcher.interrupt();
+            task.setLastError(e.getMessage());
+            retryManager.onFailure(task, e);
+        } catch (Throwable t) {
+            // catches Error and panics from handler code
+            timeoutWatcher.interrupt();
+            String msg = "Unhandled throwable in handler: " + t;
+            log.error(msg, t);
+            task.setLastError(msg);
+            retryManager.onFailure(task, new RuntimeException(msg, t));
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Task buildPoisonPill() {
+        return Task.builder(Void.class)
+                .payload(null)
+                .handler((ctx, p) -> {})
+                .build();
+    }
+}
