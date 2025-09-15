@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Entry point for the taskq library.
@@ -29,8 +30,12 @@ public final class TaskQueue<T> {
     private final RetryManager<T> retryManager;
     private final WorkerPool<T> workerPool;
     private final Dispatcher<T> dispatcher;
-    private final AtomicBoolean closing = new AtomicBoolean(false);
-    private final AtomicBoolean started = new AtomicBoolean(false);
+    private final AtomicBoolean closing    = new AtomicBoolean(false);
+    private final AtomicBoolean started    = new AtomicBoolean(false);
+    private final AtomicLong enqueuedTotal = new AtomicLong(0);
+
+    // wired in Phase 3 — kept null until DedupStore commit
+    private volatile DedupStore dedupStore = null;
 
     private TaskQueue(Builder<T> b) {
         this.heap        = new ThreadSafePriorityTaskHeap<>(b.initialCapacity);
@@ -86,11 +91,31 @@ public final class TaskQueue<T> {
     /**
      * Enqueue a task. Thread-safe. Returns immediately after pushing to heap.
      *
-     * @throws QueueClosedException if {@link #close(long)} has been called
+     * <p>Guards (evaluated in order):
+     * <ol>
+     *   <li>Closing flag — throws {@link QueueClosedException} if set
+     *   <li>Null task guard
+     *   <li>Idempotency key check — throws {@link DuplicateTaskException} if key
+     *       already exists in the dedup store (wired in Phase 3)
+     * </ol>
+     *
+     * @throws QueueClosedException   if {@link #close(long)} has been called
+     * @throws DuplicateTaskException if the task's idempotency key is already active
      */
     public void enqueue(Task<T> task) {
         if (closing.get()) throw new QueueClosedException();
+        if (task == null) throw new IllegalArgumentException("task must not be null");
+
+        // dedup check — no-op until DedupStore is wired in Phase 3
+        if (dedupStore != null && task.getIdempotencyKey() != null) {
+            if (!dedupStore.register(task.getIdempotencyKey())) {
+                throw new DuplicateTaskException(task.getIdempotencyKey());
+            }
+        }
+
         heap.push(task);
+        enqueuedTotal.incrementAndGet();
+        log.debug("[task={}] enqueued priority={}", task.getId(), task.getPriority());
     }
 
     /** Current runtime statistics snapshot. */
@@ -103,6 +128,9 @@ public final class TaskQueue<T> {
                 workerPool.getQueueSize()
         );
     }
+
+    /** Total number of tasks enqueued since start (monotonically increasing). */
+    public long enqueuedTotal() { return enqueuedTotal.get(); }
 
     public DeadLetterQueue<T> deadLetterQueue() { return dlq; }
 
