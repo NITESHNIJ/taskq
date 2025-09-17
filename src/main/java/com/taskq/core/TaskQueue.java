@@ -6,6 +6,8 @@ import org.slf4j.LoggerFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Entry point for the taskq library.
@@ -65,24 +67,56 @@ public final class TaskQueue<T> {
      * Gracefully shut down the queue.
      *
      * <ol>
-     *   <li>Sets closing flag — further enqueue() calls throw {@link QueueClosedException}
-     *   <li>Stops the dispatcher — no new tasks leave the heap
-     *   <li>Waits up to {@code drainTimeoutMs} for in-flight workers to finish
+     *   <li>Sets {@code closing} AtomicBoolean — enqueue() throws immediately
+     *   <li>Stops the Dispatcher — no more tasks leave the heap
+     *   <li>Calls WorkerPool.shutdown(drainTimeoutMs) — sends one POISON_PILL per worker,
+     *       then awaits the CountDownLatch; workers finish their current task before exiting
+     *   <li>Any tasks still in the WorkerPool's work queue (not yet picked up by a worker)
+     *       are drained back into the heap so they survive a restart via backend recovery
      * </ol>
      *
-     * @param drainTimeoutMs maximum milliseconds to wait for in-flight tasks
+     * <p>Idempotent — subsequent calls after the first are no-ops.
+     *
+     * @param drainTimeoutMs maximum milliseconds to wait for in-flight tasks to complete
      */
     public void close(long drainTimeoutMs) {
         if (!closing.compareAndSet(false, true)) return;
-        log.info("TaskQueue shutting down (drain timeout {}ms)", drainTimeoutMs);
+
+        long closeStart = System.currentTimeMillis();
+        log.info("TaskQueue closing — drain timeout {}ms, heap={}, active workers={}",
+                drainTimeoutMs, heap.size(), workerPool.getActiveWorkers());
+
+        // 1. Stop dispatcher so no new tasks move from heap → work queue
         dispatcher.stop();
+
+        // 2. Drain the work queue back to the heap before sending poison pills.
+        //    Tasks in the work queue are already past the heap but not yet executing;
+        //    returning them to the heap lets them be recovered via backend on restart.
+        List<Task<T>> unstarted = new ArrayList<>();
+        workerPool.getWorkQueue().drainTo(unstarted);
+        int drained = 0;
+        for (Task<T> t : unstarted) {
+            //noinspection unchecked
+            if (t != WorkerPool.POISON_PILL) {
+                heap.push(t);
+                drained++;
+            }
+        }
+        if (drained > 0) {
+            log.info("Returned {} unstarted tasks from work queue to heap", drained);
+        }
+
+        // 3. Wait for in-flight workers to finish
         try {
             workerPool.shutdown(drainTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("Interrupted while waiting for workers to drain");
+            log.warn("Interrupted while draining workers");
         }
-        log.info("TaskQueue shut down");
+
+        long elapsed = System.currentTimeMillis() - closeStart;
+        log.info("TaskQueue closed in {}ms — remaining heap={}, dlq={}",
+                elapsed, heap.size(), dlq.size());
     }
 
     // -----------------------------------------------------------------------
