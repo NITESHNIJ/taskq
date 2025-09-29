@@ -1,11 +1,27 @@
 package com.taskq.core;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+
 /**
- * Placeholder — full implementation in the retry phase (commits 17-21).
- * WorkerPool calls these methods; having them here keeps the project
- * compilable after every commit.
+ * Orchestrates attempt counting, backoff scheduling, and DLQ routing.
+ *
+ * <p>Called by {@link WorkerPool} after each handler execution:
+ * <ul>
+ *   <li>{@link #onSuccess(Task)} — task is done; remove from backend
+ *   <li>{@link #onFailure(Task, Throwable)} — schedule retry or route to DLQ
+ *   <li>{@link #onNonRetryableFailure(Task, NonRetryableException)} — immediate DLQ
+ * </ul>
+ *
+ * <p>Retry scheduling is done by computing {@code nextRunAt = now + jitteredDelay}
+ * and pushing the task back to the heap. The {@link Dispatcher} will not surface
+ * it to workers until {@code nextRunAt <= now}.
  */
 public class RetryManager<T> {
+
+    private static final Logger log = LoggerFactory.getLogger(RetryManager.class);
 
     private final ThreadSafePriorityTaskHeap<T> heap;
     private final DeadLetterQueue<T> dlq;
@@ -15,21 +31,56 @@ public class RetryManager<T> {
         this.dlq  = dlq;
     }
 
+    /** Task completed successfully — no further action needed (backend delete wired in Phase 3). */
     public void onSuccess(Task<T> task) {
-        // backend.delete() wired in full implementation
+        log.debug("[task={}] succeeded after {} attempt(s)", task.getId(), task.getAttempts());
     }
 
+    /**
+     * Task failed with a retryable exception.
+     *
+     * <p>If attempts exhausted → DLQ. Otherwise compute jittered backoff,
+     * set {@code task.nextRunAt}, and push back to heap.
+     */
     public void onFailure(Task<T> task, Throwable cause) {
         RetryPolicy policy = task.getRetryPolicy();
+
         if (task.getAttempts() >= policy.getMaxAttempts()) {
-            dlq.add(task, cause.getMessage());
-        } else {
-            // re-enqueue immediately; backoff scheduling added in commit 19
-            heap.push(task);
+            String reason = summarise(cause);
+            log.warn("[task={}] exhausted {} attempts, routing to DLQ: {}",
+                    task.getId(), policy.getMaxAttempts(), reason);
+            task.setLastError(reason);
+            dlq.add(task, reason);
+            return;
         }
+
+        JitteredBackoff backoff = JitteredBackoff.from(policy);
+        java.time.Duration delay = backoff.delayFor(task.getAttempts());
+        Instant nextRun = Instant.now().plus(delay);
+        task.setNextRunAt(nextRun);
+        task.setLastError(summarise(cause));
+
+        log.debug("[task={}] attempt {}/{} failed ({}), retry in {}ms",
+                task.getId(), task.getAttempts(), policy.getMaxAttempts(),
+                cause.getClass().getSimpleName(), delay.toMillis());
+
+        heap.push(task);
     }
 
+    /**
+     * Task threw {@link NonRetryableException} — skip backoff, go to DLQ immediately.
+     */
     public void onNonRetryableFailure(Task<T> task, NonRetryableException cause) {
-        dlq.add(task, cause.getMessage());
+        String reason = summarise(cause);
+        log.warn("[task={}] non-retryable failure after {} attempt(s), routing to DLQ: {}",
+                task.getId(), task.getAttempts(), reason);
+        task.setLastError(reason);
+        dlq.add(task, reason);
+    }
+
+    private String summarise(Throwable t) {
+        if (t == null) return "unknown";
+        String msg = t.getMessage();
+        return (msg != null && !msg.isBlank()) ? msg : t.getClass().getSimpleName();
     }
 }
