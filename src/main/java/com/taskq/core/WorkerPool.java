@@ -140,8 +140,15 @@ public final class WorkerPool<T> {
             retryManager.onNonRetryableFailure(task, e);
         } catch (Exception e) {
             timeoutWatcher.interrupt();
-            task.setLastError(e.getMessage());
-            retryManager.onFailure(task, e);
+            // detect NonRetryableException wrapped inside ExecutionException or similar
+            NonRetryableException nre = NonRetryableErrors.unwrap(e);
+            if (nre != null) {
+                task.setLastError(nre.getMessage());
+                retryManager.onNonRetryableFailure(task, nre);
+            } else {
+                task.setLastError(e.getMessage());
+                retryManager.onFailure(task, e);
+            }
         } catch (Throwable t) {
             // catches Error and panics from handler code
             timeoutWatcher.interrupt();
