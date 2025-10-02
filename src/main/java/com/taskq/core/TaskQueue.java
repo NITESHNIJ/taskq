@@ -40,11 +40,13 @@ public final class TaskQueue<T> {
     private volatile DedupStore dedupStore = null;
 
     private TaskQueue(Builder<T> b) {
-        this.heap        = new ThreadSafePriorityTaskHeap<>(b.initialCapacity);
-        this.dlq         = new DeadLetterQueue<>(b.dlqMaxSize);
+        this.heap         = new ThreadSafePriorityTaskHeap<>(b.initialCapacity);
+        this.dlq          = new DeadLetterQueue<>(b.dlqMaxSize);
         this.retryManager = new RetryManager<>(heap, dlq);
-        this.workerPool  = new WorkerPool<>(b.workerCount, b.workerCount * 2, retryManager);
-        this.dispatcher  = new Dispatcher<>(heap, workerPool);
+        this.workerPool   = new WorkerPool<>(b.workerCount, b.workerCount * 2, retryManager);
+        this.dispatcher   = new Dispatcher<>(heap, workerPool);
+        // wire retry scheduler now that dispatcher exists
+        this.retryManager.setRetryScheduler(new RetryScheduler<>(dispatcher));
     }
 
     // -----------------------------------------------------------------------

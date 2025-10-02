@@ -70,6 +70,16 @@ public final class Dispatcher<T> {
         log.info("Dispatcher stopped");
     }
 
+    /**
+     * Trigger an immediate dispatch pass outside of the regular 100ms schedule.
+     * Called by {@link RetryScheduler} when a delayed retry task becomes due.
+     */
+    public void triggerDispatch() {
+        if (running.get()) {
+            scheduler.submit(this::dispatchReady);
+        }
+    }
+
     // -----------------------------------------------------------------------
 
     private void dispatchReady() {

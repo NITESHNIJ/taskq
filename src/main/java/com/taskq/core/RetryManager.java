@@ -25,10 +25,16 @@ public class RetryManager<T> {
 
     private final ThreadSafePriorityTaskHeap<T> heap;
     private final DeadLetterQueue<T> dlq;
+    private volatile RetryScheduler<T> retryScheduler; // wired after Dispatcher is created
 
     public RetryManager(ThreadSafePriorityTaskHeap<T> heap, DeadLetterQueue<T> dlq) {
         this.heap = heap;
         this.dlq  = dlq;
+    }
+
+    /** Called by TaskQueue after the Dispatcher is constructed. */
+    public void setRetryScheduler(RetryScheduler<T> rs) {
+        this.retryScheduler = rs;
     }
 
     /** Task completed successfully — no further action needed (backend delete wired in Phase 3). */
@@ -65,6 +71,9 @@ public class RetryManager<T> {
                 cause.getClass().getSimpleName(), delay.toMillis());
 
         heap.push(task);
+        if (retryScheduler != null) {
+            retryScheduler.scheduleWakeup(task);
+        }
     }
 
     /**
