@@ -3,11 +3,11 @@ package com.taskq.core;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Entry point for the taskq library.
@@ -169,6 +169,61 @@ public final class TaskQueue<T> {
     public long enqueuedTotal() { return enqueuedTotal.get(); }
 
     public DeadLetterQueue<T> deadLetterQueue() { return dlq; }
+
+    /**
+     * Re-enqueue a single DLQ entry by task ID, resetting its attempt counter.
+     *
+     * @param taskId the ID of the DLQ entry to replay
+     * @param handler the handler to use for re-execution (original is not stored in DLQ)
+     * @return {@code true} if the entry was found and re-enqueued
+     * @throws QueueClosedException if the queue is shutting down
+     */
+    public boolean replayDLQ(String taskId, HandlerFunc<T> handler) {
+        if (closing.get()) throw new QueueClosedException();
+        DeadLetterQueue.Entry<T> entry = dlq.remove(taskId);
+        if (entry == null) return false;
+
+        Task<T> replayed = Task.<T>builder(null)
+                .id(entry.taskId())
+                .idempotencyKey(entry.idempotencyKey())
+                .priority(entry.priority())
+                .payload(entry.payload())
+                .handler(handler)
+                .retryPolicy(RetryPolicy.DEFAULT)
+                .build();
+
+        heap.push(replayed);
+        log.info("[task={}] replayed from DLQ", taskId);
+        return true;
+    }
+
+    /**
+     * Re-enqueue all DLQ entries, resetting attempt counters on each.
+     *
+     * @param handler the handler to use for all replayed tasks
+     * @return number of tasks re-enqueued
+     * @throws QueueClosedException if the queue is shutting down
+     */
+    public int replayAllDLQ(HandlerFunc<T> handler) {
+        if (closing.get()) throw new QueueClosedException();
+        List<DeadLetterQueue.Entry<T>> all = dlq.list();
+        dlq.clear();
+        int count = 0;
+        for (DeadLetterQueue.Entry<T> entry : all) {
+            Task<T> replayed = Task.<T>builder(null)
+                    .id(entry.taskId())
+                    .idempotencyKey(entry.idempotencyKey())
+                    .priority(entry.priority())
+                    .payload(entry.payload())
+                    .handler(handler)
+                    .retryPolicy(RetryPolicy.DEFAULT)
+                    .build();
+            heap.push(replayed);
+            count++;
+        }
+        log.info("Replayed {} tasks from DLQ", count);
+        return count;
+    }
 
     // -----------------------------------------------------------------------
     // Builder
