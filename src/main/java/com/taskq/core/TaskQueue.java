@@ -36,8 +36,8 @@ public final class TaskQueue<T> {
     private final AtomicBoolean started    = new AtomicBoolean(false);
     private final AtomicLong enqueuedTotal = new AtomicLong(0);
 
-    // wired in Phase 3 — kept null until DedupStore commit
-    private volatile DedupStore dedupStore = null;
+    private final InMemoryDedupStore dedupStore;
+    private final DedupStoreEvictor  dedupEvictor;
 
     private TaskQueue(Builder<T> b) {
         this.heap         = new ThreadSafePriorityTaskHeap<>(b.initialCapacity);
@@ -45,8 +45,13 @@ public final class TaskQueue<T> {
         this.retryManager = new RetryManager<>(heap, dlq);
         this.workerPool   = new WorkerPool<>(b.workerCount, b.workerCount * 2, retryManager);
         this.dispatcher   = new Dispatcher<>(heap, workerPool);
-        // wire retry scheduler now that dispatcher exists
         this.retryManager.setRetryScheduler(new RetryScheduler<>(dispatcher));
+
+        this.dedupStore   = new InMemoryDedupStore(b.dedupTtl);
+        this.dedupEvictor = new DedupStoreEvictor(dedupStore, b.dedupEvictIntervalSeconds);
+
+        // wire dedup release into retry manager so keys are freed on completion
+        this.retryManager.setDedupStore(dedupStore);
     }
 
     // -----------------------------------------------------------------------
@@ -62,6 +67,7 @@ public final class TaskQueue<T> {
         }
         workerPool.start();
         dispatcher.start();
+        dedupEvictor.start();
         log.info("TaskQueue started");
     }
 
@@ -88,8 +94,9 @@ public final class TaskQueue<T> {
         log.info("TaskQueue closing — drain timeout {}ms, heap={}, active workers={}",
                 drainTimeoutMs, heap.size(), workerPool.getActiveWorkers());
 
-        // 1. Stop dispatcher so no new tasks move from heap → work queue
+        // 1. Stop background services
         dispatcher.stop();
+        dedupEvictor.stop();
 
         // 2. Drain the work queue back to the heap before sending poison pills.
         //    Tasks in the work queue are already past the heap but not yet executing;
@@ -142,8 +149,8 @@ public final class TaskQueue<T> {
         if (closing.get()) throw new QueueClosedException();
         if (task == null) throw new IllegalArgumentException("task must not be null");
 
-        // dedup check — no-op until DedupStore is wired in Phase 3
-        if (dedupStore != null && task.getIdempotencyKey() != null) {
+        // idempotency key deduplication
+        if (task.getIdempotencyKey() != null) {
             if (!dedupStore.register(task.getIdempotencyKey())) {
                 throw new DuplicateTaskException(task.getIdempotencyKey());
             }
@@ -231,13 +238,17 @@ public final class TaskQueue<T> {
     public static <T> Builder<T> builder() { return new Builder<>(); }
 
     public static final class Builder<T> {
-        private int workerCount    = Runtime.getRuntime().availableProcessors();
-        private int initialCapacity = 256;
-        private int dlqMaxSize     = 10_000;
+        private int      workerCount             = Runtime.getRuntime().availableProcessors();
+        private int      initialCapacity          = 256;
+        private int      dlqMaxSize              = 10_000;
+        private java.time.Duration dedupTtl      = InMemoryDedupStore.DEFAULT_TTL;
+        private long     dedupEvictIntervalSeconds = 60L;
 
-        public Builder<T> workerCount(int v)     { this.workerCount = v;     return this; }
-        public Builder<T> initialCapacity(int v) { this.initialCapacity = v; return this; }
-        public Builder<T> dlqMaxSize(int v)      { this.dlqMaxSize = v;      return this; }
+        public Builder<T> workerCount(int v)              { this.workerCount = v;              return this; }
+        public Builder<T> initialCapacity(int v)           { this.initialCapacity = v;          return this; }
+        public Builder<T> dlqMaxSize(int v)               { this.dlqMaxSize = v;               return this; }
+        public Builder<T> dedupTtl(java.time.Duration v)  { this.dedupTtl = v;                return this; }
+        public Builder<T> dedupEvictInterval(long seconds){ this.dedupEvictIntervalSeconds = seconds; return this; }
 
         public TaskQueue<T> build() {
             if (workerCount < 1) throw new IllegalArgumentException("workerCount must be >= 1");
