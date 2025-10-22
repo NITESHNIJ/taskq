@@ -1,5 +1,7 @@
 package com.taskq.core;
 
+import com.taskq.backend.Backend;
+import com.taskq.backend.BackendRecovery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,6 +40,7 @@ public final class TaskQueue<T> {
 
     private final InMemoryDedupStore dedupStore;
     private final DedupStoreEvictor  dedupEvictor;
+    private final Backend<T>         backend;       // null = in-memory only
 
     private TaskQueue(Builder<T> b) {
         this.heap         = new ThreadSafePriorityTaskHeap<>(b.initialCapacity);
@@ -49,9 +52,12 @@ public final class TaskQueue<T> {
 
         this.dedupStore   = new InMemoryDedupStore(b.dedupTtl);
         this.dedupEvictor = new DedupStoreEvictor(dedupStore, b.dedupEvictIntervalSeconds);
-
-        // wire dedup release into retry manager so keys are freed on completion
         this.retryManager.setDedupStore(dedupStore);
+
+        this.backend = b.backend;
+        if (this.backend != null) {
+            this.retryManager.setBackend(this.backend);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -65,6 +71,11 @@ public final class TaskQueue<T> {
         if (!started.compareAndSet(false, true)) {
             throw new IllegalStateException("Queue already started");
         }
+        // crash recovery — re-hydrate heap before accepting new tasks
+        if (backend != null) {
+            new BackendRecovery<>(backend, heap).recover();
+        }
+
         workerPool.start();
         dispatcher.start();
         dedupEvictor.start();
@@ -122,6 +133,8 @@ public final class TaskQueue<T> {
             Thread.currentThread().interrupt();
             log.warn("Interrupted while draining workers");
         }
+
+        if (backend != null) backend.close();
 
         long elapsed = System.currentTimeMillis() - closeStart;
         log.info("TaskQueue closed in {}ms — remaining heap={}, dlq={}",
@@ -238,17 +251,19 @@ public final class TaskQueue<T> {
     public static <T> Builder<T> builder() { return new Builder<>(); }
 
     public static final class Builder<T> {
-        private int      workerCount             = Runtime.getRuntime().availableProcessors();
-        private int      initialCapacity          = 256;
-        private int      dlqMaxSize              = 10_000;
-        private java.time.Duration dedupTtl      = InMemoryDedupStore.DEFAULT_TTL;
-        private long     dedupEvictIntervalSeconds = 60L;
+        private int      workerCount               = Runtime.getRuntime().availableProcessors();
+        private int      initialCapacity            = 256;
+        private int      dlqMaxSize                = 10_000;
+        private java.time.Duration dedupTtl        = InMemoryDedupStore.DEFAULT_TTL;
+        private long     dedupEvictIntervalSeconds  = 60L;
+        private Backend<T> backend                 = null;
 
-        public Builder<T> workerCount(int v)              { this.workerCount = v;              return this; }
-        public Builder<T> initialCapacity(int v)           { this.initialCapacity = v;          return this; }
-        public Builder<T> dlqMaxSize(int v)               { this.dlqMaxSize = v;               return this; }
-        public Builder<T> dedupTtl(java.time.Duration v)  { this.dedupTtl = v;                return this; }
-        public Builder<T> dedupEvictInterval(long seconds){ this.dedupEvictIntervalSeconds = seconds; return this; }
+        public Builder<T> workerCount(int v)               { this.workerCount = v;              return this; }
+        public Builder<T> initialCapacity(int v)            { this.initialCapacity = v;          return this; }
+        public Builder<T> dlqMaxSize(int v)                { this.dlqMaxSize = v;               return this; }
+        public Builder<T> dedupTtl(java.time.Duration v)   { this.dedupTtl = v;                return this; }
+        public Builder<T> dedupEvictInterval(long seconds) { this.dedupEvictIntervalSeconds = seconds; return this; }
+        public Builder<T> backend(Backend<T> v)            { this.backend = v;                  return this; }
 
         public TaskQueue<T> build() {
             if (workerCount < 1) throw new IllegalArgumentException("workerCount must be >= 1");

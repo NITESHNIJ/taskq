@@ -1,5 +1,6 @@
 package com.taskq.core;
 
+import com.taskq.backend.Backend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,8 +26,9 @@ public class RetryManager<T> {
 
     private final ThreadSafePriorityTaskHeap<T> heap;
     private final DeadLetterQueue<T> dlq;
-    private volatile RetryScheduler<T>    retryScheduler; // wired after Dispatcher is created
-    private volatile InMemoryDedupStore   dedupStore;     // wired after DedupStore is created
+    private volatile RetryScheduler<T>    retryScheduler;
+    private volatile InMemoryDedupStore   dedupStore;
+    private volatile Backend<T>           backend;
 
     public RetryManager(ThreadSafePriorityTaskHeap<T> heap, DeadLetterQueue<T> dlq) {
         this.heap = heap;
@@ -43,15 +45,21 @@ public class RetryManager<T> {
         this.dedupStore = ds;
     }
 
+    /** Called by TaskQueue when a durable backend is configured. */
+    public void setBackend(Backend<T> b) {
+        this.backend = b;
+    }
+
     private void releaseDedup(Task<T> task) {
         if (dedupStore != null && task.getIdempotencyKey() != null) {
             dedupStore.release(task.getIdempotencyKey());
         }
     }
 
-    /** Task completed successfully — release idempotency key so re-enqueue is allowed. */
+    /** Task completed successfully — delete from backend, release idempotency key. */
     public void onSuccess(Task<T> task) {
         log.debug("[task={}] succeeded after {} attempt(s)", task.getId(), task.getAttempts());
+        if (backend != null) backend.delete(task.getId());
         releaseDedup(task);
     }
 
@@ -85,6 +93,7 @@ public class RetryManager<T> {
                 cause.getClass().getSimpleName(), delay.toMillis());
 
         heap.push(task);
+        if (backend != null) backend.save(task); // persist updated nextRunAt + attempts
         if (retryScheduler != null) {
             retryScheduler.scheduleWakeup(task);
         }
