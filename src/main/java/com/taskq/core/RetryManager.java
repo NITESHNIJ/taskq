@@ -1,6 +1,7 @@
 package com.taskq.core;
 
 import com.taskq.backend.Backend;
+import com.taskq.metrics.QueueMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,6 +30,7 @@ public class RetryManager<T> {
     private volatile RetryScheduler<T>    retryScheduler;
     private volatile InMemoryDedupStore   dedupStore;
     private volatile Backend<T>           backend;
+    private volatile QueueMetrics         metrics;
 
     public RetryManager(ThreadSafePriorityTaskHeap<T> heap, DeadLetterQueue<T> dlq) {
         this.heap = heap;
@@ -50,6 +52,10 @@ public class RetryManager<T> {
         this.backend = b;
     }
 
+    public void setMetrics(QueueMetrics m) {
+        this.metrics = m;
+    }
+
     private void releaseDedup(Task<T> task) {
         if (dedupStore != null && task.getIdempotencyKey() != null) {
             dedupStore.release(task.getIdempotencyKey());
@@ -60,6 +66,7 @@ public class RetryManager<T> {
     public void onSuccess(Task<T> task) {
         log.debug("[task={}] succeeded after {} attempt(s)", task.getId(), task.getAttempts());
         if (backend != null) backend.delete(task.getId());
+        if (metrics != null) metrics.recordSuccess();
         releaseDedup(task);
     }
 
@@ -78,10 +85,12 @@ public class RetryManager<T> {
                     task.getId(), policy.getMaxAttempts(), reason);
             task.setLastError(reason);
             dlq.add(task, reason);
+            if (metrics != null) metrics.recordDlq();
             releaseDedup(task);
             return;
         }
 
+        if (metrics != null) metrics.recordRetry();
         JitteredBackoff backoff = JitteredBackoff.from(policy);
         java.time.Duration delay = backoff.delayFor(task.getAttempts());
         Instant nextRun = Instant.now().plus(delay);
@@ -108,6 +117,7 @@ public class RetryManager<T> {
                 task.getId(), task.getAttempts(), reason);
         task.setLastError(reason);
         dlq.add(task, reason);
+        if (metrics != null) metrics.recordDlq();
         releaseDedup(task);
     }
 

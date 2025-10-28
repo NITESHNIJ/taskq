@@ -2,6 +2,9 @@ package com.taskq.core;
 
 import com.taskq.backend.Backend;
 import com.taskq.backend.BackendRecovery;
+import com.taskq.metrics.QueueMetrics;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,7 +43,8 @@ public final class TaskQueue<T> {
 
     private final InMemoryDedupStore dedupStore;
     private final DedupStoreEvictor  dedupEvictor;
-    private final Backend<T>         backend;       // null = in-memory only
+    private final Backend<T>         backend;
+    private final QueueMetrics       metrics;
 
     private TaskQueue(Builder<T> b) {
         this.heap         = new ThreadSafePriorityTaskHeap<>(b.initialCapacity);
@@ -58,6 +62,9 @@ public final class TaskQueue<T> {
         if (this.backend != null) {
             this.retryManager.setBackend(this.backend);
         }
+
+        this.metrics = new QueueMetrics(b.meterRegistry);
+        this.retryManager.setMetrics(this.metrics);
     }
 
     // -----------------------------------------------------------------------
@@ -79,6 +86,7 @@ public final class TaskQueue<T> {
         workerPool.start();
         dispatcher.start();
         dedupEvictor.start();
+        metrics.bindGauges(this::stats);
         log.info("TaskQueue started");
     }
 
@@ -165,12 +173,14 @@ public final class TaskQueue<T> {
         // idempotency key deduplication
         if (task.getIdempotencyKey() != null) {
             if (!dedupStore.register(task.getIdempotencyKey())) {
+                metrics.recordDedupHit();
                 throw new DuplicateTaskException(task.getIdempotencyKey());
             }
         }
 
         heap.push(task);
         enqueuedTotal.incrementAndGet();
+        metrics.recordEnqueued();
         log.debug("[task={}] enqueued priority={}", task.getId(), task.getPriority());
     }
 
@@ -256,7 +266,8 @@ public final class TaskQueue<T> {
         private int      dlqMaxSize                = 10_000;
         private java.time.Duration dedupTtl        = InMemoryDedupStore.DEFAULT_TTL;
         private long     dedupEvictIntervalSeconds  = 60L;
-        private Backend<T> backend                 = null;
+        private Backend<T>    backend              = null;
+        private MeterRegistry meterRegistry        = new SimpleMeterRegistry();
 
         public Builder<T> workerCount(int v)               { this.workerCount = v;              return this; }
         public Builder<T> initialCapacity(int v)            { this.initialCapacity = v;          return this; }
@@ -264,6 +275,7 @@ public final class TaskQueue<T> {
         public Builder<T> dedupTtl(java.time.Duration v)   { this.dedupTtl = v;                return this; }
         public Builder<T> dedupEvictInterval(long seconds) { this.dedupEvictIntervalSeconds = seconds; return this; }
         public Builder<T> backend(Backend<T> v)            { this.backend = v;                  return this; }
+        public Builder<T> meterRegistry(MeterRegistry v)  { this.meterRegistry = v;            return this; }
 
         public TaskQueue<T> build() {
             if (workerCount < 1) throw new IllegalArgumentException("workerCount must be >= 1");
