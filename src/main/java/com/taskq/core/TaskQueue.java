@@ -3,6 +3,7 @@ package com.taskq.core;
 import com.taskq.backend.Backend;
 import com.taskq.backend.BackendRecovery;
 import com.taskq.metrics.QueueMetrics;
+import com.taskq.metrics.TaskTimer;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.slf4j.Logger;
@@ -65,6 +66,7 @@ public final class TaskQueue<T> {
 
         this.metrics = new QueueMetrics(b.meterRegistry);
         this.retryManager.setMetrics(this.metrics);
+        this.workerPool.setTaskTimer(new TaskTimer(b.meterRegistry));
     }
 
     // -----------------------------------------------------------------------

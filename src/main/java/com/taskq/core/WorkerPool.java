@@ -1,5 +1,6 @@
 package com.taskq.core;
 
+import com.taskq.metrics.TaskTimer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,12 +34,17 @@ public final class WorkerPool<T> {
     private final CountDownLatch shutdownLatch;
     private volatile int workerCount;
     private volatile boolean stopping = false;
+    private volatile TaskTimer taskTimer;
 
     public WorkerPool(int workerCount, int queueCapacity, RetryManager<T> retryManager) {
         this.workerCount   = workerCount;
         this.retryManager  = retryManager;
         this.workQueue     = new LinkedBlockingQueue<>(queueCapacity);
         this.shutdownLatch = new CountDownLatch(workerCount);
+    }
+
+    public void setTaskTimer(TaskTimer timer) {
+        this.taskTimer = timer;
     }
 
     /** Start all worker threads. Called once by {@link TaskQueue#start()}. */
@@ -110,9 +116,9 @@ public final class WorkerPool<T> {
     private void executeTask(Task<T> task) {
         task.incrementAttempts();
         CancellationToken token = new CancellationToken();
+        long timerStart = taskTimer != null ? taskTimer.start() : 0L;
 
         Thread handlerThread = Thread.currentThread();
-        // schedule timeout cancellation
         Thread timeoutWatcher = new Thread(() -> {
             try {
                 Thread.sleep(task.getTimeoutMillis());
@@ -125,22 +131,24 @@ public final class WorkerPool<T> {
 
         try {
             task.getHandler().handle(token, task.getPayload());
-            // success — clear interrupt flag set by timeout watcher race
             Thread.interrupted();
             timeoutWatcher.interrupt();
+            if (taskTimer != null) taskTimer.recordSuccess(timerStart, task.getPriority());
             retryManager.onSuccess(task);
         } catch (InterruptedException e) {
             timeoutWatcher.interrupt();
             Thread.interrupted();
+            if (taskTimer != null) taskTimer.recordFailure(timerStart, task.getPriority());
             task.setLastError("Task timed out after " + task.getTimeoutMillis() + "ms");
             retryManager.onFailure(task, new TaskTimeoutException(task.getTimeoutMillis()));
         } catch (NonRetryableException e) {
             timeoutWatcher.interrupt();
+            if (taskTimer != null) taskTimer.recordFailure(timerStart, task.getPriority());
             task.setLastError(e.getMessage());
             retryManager.onNonRetryableFailure(task, e);
         } catch (Exception e) {
             timeoutWatcher.interrupt();
-            // detect NonRetryableException wrapped inside ExecutionException or similar
+            if (taskTimer != null) taskTimer.recordFailure(timerStart, task.getPriority());
             NonRetryableException nre = NonRetryableErrors.unwrap(e);
             if (nre != null) {
                 task.setLastError(nre.getMessage());
