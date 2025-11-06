@@ -29,6 +29,7 @@ public final class Dispatcher<T> {
     private final ThreadSafePriorityTaskHeap<T> heap;
     private final WorkerPool<T> workerPool;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean paused  = new AtomicBoolean(false);
     private ScheduledExecutorService scheduler;
 
     public Dispatcher(ThreadSafePriorityTaskHeap<T> heap, WorkerPool<T> workerPool) {
@@ -82,8 +83,17 @@ public final class Dispatcher<T> {
 
     // -----------------------------------------------------------------------
 
+    /** Pause or resume task dispatch without stopping the scheduler thread. */
+    public void setPaused(boolean value) {
+        paused.set(value);
+        log.info("Dispatcher {}", value ? "paused" : "resumed");
+    }
+
+    public boolean isPaused() { return paused.get(); }
+
     private void dispatchReady() {
         if (!running.get()) return;
+        if (paused.get()) return;
         try {
             Task<T> task;
             while ((task = heap.pollReady()) != null) {

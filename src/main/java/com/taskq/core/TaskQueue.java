@@ -202,6 +202,9 @@ public final class TaskQueue<T> {
 
     public DeadLetterQueue<T> deadLetterQueue() { return dlq; }
 
+    /** Expose dispatcher for admin pause/resume and dynamic scaling. */
+    public Dispatcher<T> dispatcher() { return dispatcher; }
+
     /**
      * Re-enqueue a single DLQ entry by task ID, resetting its attempt counter.
      *
