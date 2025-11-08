@@ -63,6 +63,39 @@ public final class WorkerPool<T> {
     }
 
     /**
+     * Dynamically resize the worker pool.
+     *
+     * <p>Scale-up (n &gt; current): starts {@code n - current} new daemon worker threads.
+     * Scale-down (n &lt; current): sends {@code current - n} POISON_PILLs to the work
+     * queue; each excess worker exits after finishing its in-flight task.
+     *
+     * @param n new worker count (must be &gt;= 1)
+     * @return the previous worker count
+     */
+    @SuppressWarnings("unchecked")
+    public synchronized int setWorkerCount(int n) {
+        if (n < 1) throw new IllegalArgumentException("workerCount must be >= 1");
+        int prev = workerCount;
+        if (n > prev) {
+            // scale up
+            for (int i = prev; i < n; i++) {
+                Thread t = new Thread(this::workerLoop, "taskq-worker-" + i);
+                t.setDaemon(true);
+                t.start();
+            }
+            log.info("WorkerPool scaled up {} → {}", prev, n);
+        } else if (n < prev) {
+            // scale down: each POISON_PILL exits one worker
+            for (int i = 0; i < prev - n; i++) {
+                workQueue.offer((Task<T>) POISON_PILL);
+            }
+            log.info("WorkerPool scaling down {} → {} (poison pills sent)", prev, n);
+        }
+        workerCount = n;
+        return prev;
+    }
+
+    /**
      * Signal all workers to stop, wait up to {@code timeout} for them to finish
      * in-flight tasks, then return. Any tasks still in the work queue are drained
      * and returned to the caller for re-enqueue.
