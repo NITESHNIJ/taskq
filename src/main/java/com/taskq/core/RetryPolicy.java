@@ -3,8 +3,21 @@ package com.taskq.core;
 import java.time.Duration;
 
 /**
- * Configures retry behaviour for a task.
- * Use {@link Builder} to construct instances.
+ * Immutable retry configuration for a {@link Task}.
+ *
+ * <p>Delay formula (before jitter):
+ * <pre>
+ *   delay(attempt) = min(baseDelay × multiplier^(attempt-1), maxDelay)
+ * </pre>
+ * Jitter adds a uniformly-random value in {@code [0, baseDelay × jitterFraction]}
+ * to spread concurrent retries and avoid thundering-herd spikes.
+ *
+ * <p>Use {@link #DEFAULT} for standard 5-attempt exponential backoff.
+ * Use {@link #NO_RETRY} to run a task exactly once with no retry on failure.
+ *
+ * @see JitteredBackoff
+ * @see RetryManager
+ * @since 0.1.0
  */
 public final class RetryPolicy {
 
